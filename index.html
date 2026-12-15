@@ -459,43 +459,79 @@ function buildLady() {
     G(taper(.085, .056, .46), jeans, 0, 0, 0, hip);                                           // thigh
     const kn = new THREE.Group(); kn.position.y = -.45; hip.add(kn);
     G(taper(.056, .036, .42), jeans, 0, 0, 0, kn);                                            // calf to ankle
-    G(taper(.03, .028, .04), skin, 0, -.42, 0, kn);
-    G(SPH, shoe, 0, -.47, -.04, kn, .042, .03, .11);                                           // flats
-    legs.push({ hip, kn, sd });
+    const an = new THREE.Group(); an.position.y = -.42; kn.add(an);                           // ankle: the foot flexes on its own
+    G(taper(.03, .028, .04), skin, 0, 0, 0, an);
+    G(SPH, shoe, 0, -.05, -.04, an, .042, .03, .11);                                            // nurse shoes
+    legs.push({ hip, kn, an, sd });
   }
   lady.traverse(o => { if (o.isMesh) o.castShadow = true; });
   return { lady, hips, torso, head, tail, arms, legs };
 }
 const LD = buildLady(); LD.lady.scale.setScalar(1.3); LD.lady.visible = false; scene.add(LD.lady); window.__gl = { R, scene, cam }; window.__LD = LD; window.__pose = (...a) => poseLady(...a); window.__cud = (...a) => poseLadyCuddle(...a);
-function poseLady(t, gap, reach) {
-  // a real running gait: cadence follows the run speed, the knee folds back on the swing and stays soft on landing,
-  // the body rises in the flight phase, pelvis and shoulders counter-rotate, arms swing opposite the legs
+// ---- her run: a small gait engine ----
+// each foot follows a path relative to her hip: planted on the roof and sliding back at exactly her ground speed
+// while it carries her (so it never skates), then peeling off, heel kicking up, knee driving through and reaching
+// forward for the next landing. Two-bone IK turns each foot target into hip and knee angles; the ankle keeps the
+// planted foot flat and points the toe in the air. Pelvis drops on landing and rises in flight; shoulders counter-
+// rotate; arms swing from the shoulder with a lagging elbow; the head stays steady; the hair is a damped spring.
+const TH = .45, SH = .42, SOLE = .08;
+function legIK(L, fz, fy, hipY) {
+  const dz = fz, dy = (fy + SOLE) - hipY, d = Math.min(TH + SH - .002, Math.max(.25, Math.hypot(dz, dy)));
+  const flex = Math.PI - Math.acos(Math.max(-1, Math.min(1, (TH * TH + SH * SH - d * d) / (2 * TH * SH))));
+  const a = Math.atan2(dz, -dy), alpha = Math.acos(Math.max(-1, Math.min(1, (TH * TH + d * d - SH * SH) / (2 * TH * d))));
+  L.hip.rotation.x = a + alpha; L.kn.rotation.x = -flex; return a + alpha - flex;   // returns the shin's angle
+}
+function poseLady(t, gap, reach, vWorld) {
   const { lady, hips, torso, head, tail, arms, legs } = LD;
   const dt = Math.min(.05, Math.max(0, t - (LD.lt ?? t))); LD.lt = t;
-  const sp = Math.max(0, Math.min(1, ((state.speed || BASE_SPEED) - BASE_SPEED) / (MAX_SPEED - BASE_SPEED)));
-  LD.ph = ((LD.ph || 0) + dt * TAU * (1.45 + .5 * sp)) % TAU; const p = LD.ph;
-  const knee = q => { q = ((q % TAU) + TAU) % TAU; if (q < .9 * Math.PI) return .22 + .22 * Math.sin(q / .9);   // stance: soft knee
-    const u = (q - .9 * Math.PI) / (1.1 * Math.PI); return .22 + (1.35 + .25 * sp) * Math.sin(Math.PI * Math.pow(u, .75)); };   // swing: heel kicks up, then reaches forward
-  for (const L of legs) { const q = p + (L.sd < 0 ? 0 : Math.PI); L.hip.rotation.x = .16 + (.58 + .14 * sp) * Math.cos(q); L.kn.rotation.x = -knee(q); }
-  hips.position.y = .925 + .038 * (1 + Math.cos(2 * p - 1.9 * Math.PI)) / 2;          // highest in the flight between steps
-  hips.rotation.set(0, .11 * Math.cos(p), .04 * Math.sin(2 * p));                      // the leading leg's hip comes forward
-  torso.rotation.set(-(.12 + .1 * sp) + .02 * Math.sin(2 * p), -.2 * Math.cos(p), -.04 * Math.sin(2 * p));
-  head.rotation.set(.12 + .1 * sp - .02 * Math.sin(2 * p), .1 * Math.cos(p), 0);         // the head stays level and looks ahead
-  tail.rotation.set(-(.18 + .2 * sp) - .07 * Math.sin(2 * p - 1.2) - torso.rotation.x - head.rotation.x, 0, -.07 * Math.sin(p - .8));   // hair trails and bounces a beat late
-  for (const A of arms) { const q = p + (A.sd < 0 ? Math.PI : 0), r = A.sd > 0 ? reach : 0, c = Math.cos(q);
-    A.sh.rotation.x = ((.62 + .15 * sp) * c - .05) * (1 - r) + (1.25 + Math.sin(t * 3) * .07) * r;   // reaching out for Chichi
-    A.el.rotation.x = (1.5 + .35 * c) * (1 - r) + .25 * r; A.sh.rotation.z = A.sd * .12 * (1 - r) + .05 * r; }
+  const v = Math.max(.6, (vWorld ?? (state.speed || BASE_SPEED) * (state.boost || 1)) / 1.3);   // her own units per second
+  const sp = Math.max(0, Math.min(1, (v - 6.9) / 9));
+  const Lc = 2.4 + .18 * v, f = v / Lc, duty = Math.max(.16, Math.min(.36, .85 / Lc)), C = duty * Lc;   // cycle length, cadence, ground-contact share
+  LD.ph = ((LD.ph || 0) + dt * f) % 1;
+  // pelvis: lowest just after a foot lands, highest mid-flight
+  let comp = 0, flight = 1;
+  for (const L of legs) { const u = (LD.ph + (L.sd < 0 ? 0 : .5)) % 1; if (u < duty) { comp = Math.sin(Math.PI * u / duty); flight = 0; } }
+  const fu = ((LD.ph % .5) - duty) / (.5 - duty), hipY = .9 - .055 * comp * (.7 + .3 * sp) + (flight ? .03 * Math.sin(Math.PI * Math.max(0, Math.min(1, fu))) : 0);
+  hips.position.y = hipY + .04;
+  const kick = .22 + .2 * sp;
+  for (const L of legs) {
+    const u = (LD.ph + (L.sd < 0 ? 0 : .5)) % 1; let fz, fy, toe;
+    if (u < duty) { const w = u / duty; fz = .4 * C - w * C; fy = 0; toe = 0; }                 // planted: slides back under her at ground speed
+    else { const w = (u - duty) / (1 - duty), e = w * w * (3 - 2 * w);
+      fz = -.6 * C + C * e + (.18 + .12 * sp) * Math.sin(Math.PI * w) * w;                       // recovers forward, knee driving through
+      fy = kick * Math.pow(Math.sin(Math.PI * Math.min(1, w * 1.15)), .9);                      // heel kicks up behind
+      toe = .7 * Math.sin(Math.PI * Math.min(1, w * 1.6)) * (w < .62 ? 1 : 0) - .25 * Math.max(0, (w - .75) / .25); }
+    const shin = legIK(L, fz, fy, hipY);
+    L.an.rotation.x = -shin + toe;                                                               // flat when planted, toe points off the ground
+  }
+  const p = LD.ph * TAU, lean = .1 + .16 * sp;
+  hips.rotation.set(0, .12 * Math.cos(p), .045 * Math.sin(2 * p));
+  torso.rotation.set(-lean + .025 * comp, -.22 * Math.cos(p), -.035 * Math.sin(2 * p));
+  head.rotation.set(lean * .85 - .02 * comp, .12 * Math.cos(p), .02 * Math.sin(2 * p));        // steady gaze
+  // hair: a spring pulled back by her speed and jolted by each landing
+  const hv = (hipY - (LD.hy ?? hipY)) / Math.max(dt, 1e-3); LD.hy = hipY;
+  const tgt = -(.14 + .22 * sp), acc = (tgt - (LD.ha ?? tgt)) * 90 - (LD.hw || 0) * 9 + hv * 6;
+  LD.hw = (LD.hw || 0) + acc * dt; LD.ha = (LD.ha ?? tgt) + LD.hw * dt;
+  tail.rotation.set(LD.ha - torso.rotation.x - head.rotation.x, 0, -.08 * Math.sin(p - .9));
+  for (const A of arms) { const q = p + (A.sd < 0 ? Math.PI : 0), r = A.sd > 0 ? reach : 0, c = Math.cos(q), amp = .5 + .35 * sp;
+    A.sh.rotation.x = (amp * c + .05) * (1 - r) + (1.25 + Math.sin(t * 3) * .07) * r;
+    A.sh.rotation.y = 0; A.sh.rotation.z = A.sd * (.1 + .05 * Math.max(0, -c)) * (1 - r) + .05 * r;
+    A.el.rotation.x = (1.35 + .3 * Math.cos(q - .6)) * (1 - r) + .25 * r; }                    // the forearm lags the swing
   void gap; void lady;
 }
+// snapshot and blend every joint, so she flows from her run into the kneel with no pop
+function ladyJoints() { const J = [LD.hips, LD.torso, LD.head, LD.tail]; for (const A of LD.arms) J.push(A.sh, A.el); for (const L of LD.legs) J.push(L.hip, L.kn, L.an); return J; }
+function ladySnap() { return { y: LD.hips.position.y, r: ladyJoints().map(o => [o.rotation.x, o.rotation.y, o.rotation.z]) }; }
+function ladyBlend(A, B, w) { LD.hips.position.y = A.y + (B.y - A.y) * w; ladyJoints().forEach((o, i) => o.rotation.set(...[0, 1, 2].map(k => A.r[i][k] + (B.r[i][k] - A.r[i][k]) * w))); }
 // the ending: she kneels behind Chichi, reaches under her, lifts her chest-to-chest, stands, and rocks her with her cheek on Chichi's head
 function poseLadyCuddle(kneel, reach, lift, stand, cud, t) {
   const { hips, torso, head, tail, arms, legs } = LD;
   const k = kneel * (1 - stand);
   hips.position.y = .95 - .38 * k; hips.rotation.set(0, .05 * Math.sin(t * 1.5) * cud, 0);
-  for (const L of legs) { const front = L.sd < 0; L.hip.rotation.set(front ? 1.35 * k : -.15 * k, 0, 0); L.kn.rotation.x = -(front ? 1.45 : 1.65) * k - .04; }
-  const rock = Math.sin(t * 1.5) * cud;                                             // a slow side-to-side rock, the way you soothe a baby
+  for (const L of legs) { const front = L.sd < 0; L.hip.rotation.set(front ? 1.35 * k : -.15 * k, 0, 0); L.kn.rotation.x = -(front ? 1.45 : 1.65) * k - .04; L.an.rotation.x = front ? .1 * k : 1.2 * k; }
+  const rock = Math.sin(t * 1.5) * cud, kiss = Math.max(0, Math.sin(Math.PI * Math.min(1, Math.max(0, (t - (LD.kissT || 1e9)) / .9))));                                             // a slow side-to-side rock, the way you soothe a baby
   torso.rotation.set(-.3 * kneel * (1 - lift) - .35 * reach * (1 - lift) + .07 * lift, .04 * rock, .07 * rock);
-  head.rotation.set(-.35 * reach * (1 - lift) + (-.1 + .03 * Math.sin(t * 1.5 + .8)) * cud, .3 * cud, .28 * cud);   // looks down at her, then leans her cheek onto Chichi's head
+  head.rotation.set(-.35 * reach * (1 - lift) + (-.1 + .03 * Math.sin(t * 1.5 + .8)) * cud - .28 * kiss, .3 * cud + .15 * kiss, .28 * cud - .1 * kiss);   // looks down at her, then leans her cheek onto Chichi's head
   tail.rotation.set(-.05 - torso.rotation.x - head.rotation.x, 0, -torso.rotation.z - head.rotation.z * .8);
   for (const A of arms) {
     const inward = -A.sd;
@@ -612,7 +648,7 @@ function over(k) {
   $('overT').textContent = { pot: 'Bonk! A flower pot', puddle: 'Splash! A puddle', line: 'Tangled in the laundry', chimney: 'Thud! A chimney', vent: 'Clang! A roof vent', yarn: 'Rolled over by yarn', cart: 'Whoa! A rooftop cart' }[k] || 'Out of lives';
   $('oScore').textContent = score; $('oFish').textContent = state.fish; $('oDist').textContent = Math.floor(state.dist);
   $('bestO').textContent = 'Best score: ' + best;
-  state.endT = 0; state.calls = []; state.chase = 0; purr(false); state.pow = {}; updPows(); 
+  state.endT = 0; state.endV0 = undefined; state.calls = []; state.chase = 0; purr(false); state.pow = {}; updPows(); 
 }
 function popMsg(t) { const el = $('pop'); el.textContent = t; el.classList.add('on'); clearTimeout(popMsg.h); popMsg.h = setTimeout(() => el.classList.remove('on'), 1100); }
 function update(dt) {
@@ -738,9 +774,15 @@ function frame(now) {
   if (state.mode === 'over') {
     // she runs up, kneels, scoops Chichi into her arms; the camera comes round to watch
     const e = state.endT || 0, sm = x => { x = Math.max(0, Math.min(1, x)); return x * x * (3 - 2 * x); };
-    const run = sm(e / 1.0), turn = sm((e - .55) / .6), sit = sm((e - .9) / .4), kneel = sm((e - .9) / .45), reach = sm((e - 1.3) / .6), lift = sm((e - 2.0) / .8), stand = sm((e - 2.6) / 1.0), cud = sm((e - 2.8) / .7), gap = 3.4 + (.72 - 3.4) * run; state.endGap = gap;
+    // she brakes over the last few metres (cadence slows with her), steps in and drops to one knee
+    if (state.endV0 === undefined) { state.endV0 = Math.max(6, (state.speed || 9) * .75); LD.kissT = undefined; }
+    const D0 = 3.4 - .72, T = Math.min(1.15, Math.max(.55, 2 * D0 / state.endV0)), ue = Math.min(e, T), vNow = Math.max(0, state.endV0 * (1 - e / T));
+    const gap = 3.4 - (state.endV0 * ue - state.endV0 * ue * ue / (2 * T)) * (D0 / (state.endV0 * T / 2)); state.endGap = gap;
+    const turn = sm((e - .5) / .6), sit = sm((e - .85) / .4), kneel = sm((e - T + .05) / .5), reach = sm((e - Math.max(1.3, T + .4)) / .6), lift = sm((e - 2.0) / .8), stand = sm((e - 2.6) / 1.0), cud = sm((e - 2.8) / .7), blend = sm((e - T + .2) / .45);
+    if (e > 3.9 && LD.kissT === undefined) LD.kissT = state.t;                                    // a little kiss on her head
     LD.lady.visible = true; LD.lady.rotation.y = 0; LD.lady.position.set(state.catX, 0, gap);
-    if (run < 1) poseLady(state.t, gap, .6); else poseLadyCuddle(kneel, reach, lift, stand, cud, state.t);
+    if (blend < 1) { poseLady(state.t, gap, .6 * (1 - blend), Math.max(1, vNow)); const A = ladySnap(); poseLadyCuddle(kneel, reach, lift, stand, cud, state.t); ladyBlend(A, ladySnap(), blend); }
+    else poseLadyCuddle(kneel, reach, lift, stand, cud, state.t);
     state.held = lift; poseCat(0);
     const { cat, body, head, legs, tail } = C3; cat.visible = true; cat.rotation.order = 'YXZ';
     if (e > .8) state.objs.forEach(o => { if (o.g) o.g.visible = false; });
@@ -769,7 +811,9 @@ function frame(now) {
     const sw = sm((e - .8) / 1.3);
     const cs = sm((e - 2.4) / 1.6), camX = state.catX + .45 + .9 * cs, camY = 1.3 + .2 * cs, camZ = -2.45 + .55 * cs;
     cp = [cp[0] + (camX - cp[0]) * sw, cp[1] + (camY - cp[1]) * sw, cp[2] + (camZ - cp[2]) * sw];
-    ct = [ct[0] + (state.catX + .08 * cs - ct[0]) * sw, ct[1] + (1.2 + .12 * cs - ct[1]) * sw, ct[2] + (gap - ct[2]) * sw];
+    const arcK = Math.sin(Math.PI * sw); cp[0] += 1.7 * arcK; cp[1] += .4 * arcK;   // swing wide round her, never through her
+    const tw = sm((e - .55) / .55);   // the camera turns to look at the two of them before it swings round
+    ct = [ct[0] + (state.catX + .08 * cs - ct[0]) * tw, ct[1] + (1.0 + .32 * cs - ct[1]) * tw, ct[2] + ((gap + 0) * .5 - ct[2]) * tw];
   } else LD.lady.rotation.y = 0;
   cam.position.set(cp[0], cp[1], cp[2]); cam.lookAt(ct[0], ct[1], ct[2]);
   moon.position.set(state.catX - 4, 10, 4); moon.target.position.set(state.catX, 0, -2);
